@@ -1004,6 +1004,16 @@ impl Commands {
         }
         let mut cmd = CmRandomStirReq::default();
         cmd.as_mut_bytes()[..cmd_bytes.len()].copy_from_slice(cmd_bytes);
+        // Bound the caller-supplied size *before* rounding it up. `input_size`
+        // comes straight from the mailbox, and `next_multiple_of` wraps on
+        // overflow when overflow checks are disabled (the shipped firmware
+        // profile): 0xFFFF_FFFF rounded up to a multiple of 48 wraps to 32, which
+        // then passes the MAX_CMB_DATA_SIZE check below and stirs the wrong number
+        // of words. Rejecting the oversized input first makes the rounding
+        // unconditionally safe.
+        if cmd.input_size as usize > MAX_CMB_DATA_SIZE {
+            Err(CaliptraError::RUNTIME_MAILBOX_INVALID_PARAMS)?;
+        }
         let size = (cmd.input_size as usize).next_multiple_of(MAX_SEED_WORDS * 4);
         if size > MAX_CMB_DATA_SIZE {
             Err(CaliptraError::RUNTIME_MAILBOX_INVALID_PARAMS)?;
@@ -2846,9 +2856,16 @@ impl Commands {
         )?;
 
         // Compute and verify the GCM tag
+        //
+        // Use constant_time_eq rather than `==`: a byte-slice `==` short-circuits
+        // on the first differing byte, so the time to reject a tag leaks how many
+        // leading bytes were correct and lets a caller recover a valid tag byte by
+        // byte. Every other tag/digest comparison in this crate and in
+        // drivers/src/aes.rs already uses constant_time_eq; this was the one
+        // remaining `==`.
         let computed_tag = drivers.aes.compute_tag(aad.len(), length as usize)?;
         let expected_tag: LEArray4x4 = LEArray4x4::new(cmd.tag);
-        let tag_verified = computed_tag.as_bytes() == expected_tag.as_bytes();
+        let tag_verified = constant_time_eq(computed_tag.as_bytes(), expected_tag.as_bytes());
 
         // Build response
         let resp = mutrefbytes::<CmAesGcmDecryptDmaResp>(resp)?;

@@ -577,20 +577,33 @@ impl SetAuthManifestCmd {
             .get(..metadata_size)
             .ok_or(CaliptraError::RUNTIME_AUTH_MANIFEST_IMAGE_METADATA_LIST_INVALID_SIZE)?;
 
-        // Typecast the mailbox buffer to the image metadata collection.
-        let metadata_mailbox =
-            unsafe { &mut *(buf.as_ptr() as *mut AuthManifestImageMetadataCollection) };
+        // Read the entry count out of the mailbox bytes directly.
+        //
+        // This replaces a `&mut *(buf.as_ptr() as *mut
+        // AuthManifestImageMetadataCollection)`. That cast was unsound twice over.
+        // It fabricated a reference spanning the full 10164-byte collection from a
+        // buffer that only has to be 4 bytes long, so the reference covered memory
+        // that was never proven readable; and it produced a `&mut` from a `&[u8]`,
+        // then actually wrote through it when sorting -- violating the `noalias`
+        // guarantee on the incoming shared reference. It also meant the in-place
+        // sort mutated the very bytes the signature had just been verified over,
+        // so `buf` no longer held the signed content by the time it was persisted.
+        // Reading the count by value and doing the sort inside the persistent
+        // destination removes all three problems and needs no `unsafe`.
+        let entry_count = u32::from_le_bytes(
+            buf.get(..size_of::<u32>())
+                .and_then(|b| b.try_into().ok())
+                .ok_or(CaliptraError::RUNTIME_AUTH_MANIFEST_IMAGE_METADATA_LIST_INVALID_SIZE)?,
+        );
 
-        if metadata_mailbox.entry_count == 0
-            || metadata_mailbox.entry_count > AUTH_MANIFEST_IMAGE_METADATA_MAX_COUNT as u32
-        {
+        if entry_count == 0 || entry_count > AUTH_MANIFEST_IMAGE_METADATA_MAX_COUNT as u32 {
             Err(CaliptraError::RUNTIME_AUTH_MANIFEST_IMAGE_METADATA_LIST_INVALID_ENTRY_COUNT)?;
         }
 
         // Check if the buffer contains the entry count and all the image metadata entries specified by the entry count.
         if buf.len()
             < (size_of::<u32>()
-                + metadata_mailbox.entry_count as usize * size_of::<AuthManifestImageMetadata>())
+                + entry_count as usize * size_of::<AuthManifestImageMetadata>())
         {
             Err(CaliptraError::RUNTIME_AUTH_MANIFEST_IMAGE_METADATA_LIST_INVALID_SIZE)?;
         }
@@ -620,11 +633,10 @@ impl SetAuthManifestCmd {
             buf,
         )?;
 
-        // Sort the image metadata list by firmware ID in place. Also check for duplicate firmware IDs.        let slice =
-        let slice =
-            &mut metadata_mailbox.image_metadata_list[..metadata_mailbox.entry_count as usize];
-
-        Self::sort_and_check_duplicate_fwid(slice)?;
+        // Reject duplicate firmware IDs before anything is persisted. This runs on
+        // the read-only mailbox bytes so the check also covers `verify_only`, which
+        // never reaches the sort below.
+        Self::check_duplicate_fwid(buf, entry_count as usize)?;
 
         if !verify_only {
             // Clear the previous image metadata collection.
@@ -632,6 +644,54 @@ impl SetAuthManifestCmd {
 
             // Copy the image metadata collection to the persistent data.
             metadata_persistent.as_mut_bytes()[..buf.len()].copy_from_slice(buf);
+
+            // `zeroize()` above leaves the unused tail slots with `fw_id == 0`,
+            // which is a legitimate firmware ID. Restore the `u32::MAX` sentinel
+            // that `Default` uses so an unpopulated slot can never be mistaken for
+            // a real entry. (`find_metadata_entry` also bounds its search by
+            // `entry_count`; this is defence in depth for any other reader.)
+            for slot in metadata_persistent
+                .image_metadata_list
+                .iter_mut()
+                .skip(entry_count as usize)
+            {
+                *slot = AuthManifestImageMetadata::default();
+            }
+
+            // Sort the image metadata list by firmware ID in place, in the
+            // persistent copy rather than in the verified mailbox buffer. The
+            // sorted order is what `find_metadata_entry` binary-searches.
+            let slice = &mut metadata_persistent.image_metadata_list[..entry_count as usize];
+            Self::sort_and_check_duplicate_fwid(slice)?;
+        }
+
+        Ok(())
+    }
+
+    /// Reject duplicate firmware IDs in the raw metadata bytes.
+    ///
+    /// Reads each entry's `fw_id` at its byte offset instead of reinterpreting the
+    /// mailbox buffer as a struct, so no alignment or provenance assumption is
+    /// needed. `entry_count` is at most AUTH_MANIFEST_IMAGE_METADATA_MAX_COUNT
+    /// (127), so the quadratic scan is bounded at a few thousand comparisons.
+    fn check_duplicate_fwid(buf: &[u8], entry_count: usize) -> CaliptraResult<()> {
+        let entry_size = size_of::<AuthManifestImageMetadata>();
+        let fw_id_at = |index: usize| -> CaliptraResult<u32> {
+            let start = size_of::<u32>() + index * entry_size;
+            let bytes = buf
+                .get(start..start + size_of::<u32>())
+                .and_then(|b| b.try_into().ok())
+                .ok_or(CaliptraError::RUNTIME_AUTH_MANIFEST_IMAGE_METADATA_LIST_INVALID_SIZE)?;
+            Ok(u32::from_le_bytes(bytes))
+        };
+
+        for i in 1..entry_count {
+            let current = fw_id_at(i)?;
+            for j in 0..i {
+                if fw_id_at(j)? == current {
+                    Err(CaliptraError::RUNTIME_AUTH_MANIFEST_IMAGE_METADATA_LIST_DUPLICATE_FIRMWARE_ID)?;
+                }
+            }
         }
 
         Ok(())

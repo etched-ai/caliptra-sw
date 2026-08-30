@@ -70,23 +70,36 @@ impl AuthorizeAndStashCmd {
         let auth_manifest_image_metadata_col = &persistent_data.fw.auth_manifest_image_metadata_col;
 
         let cmd_fw_id = u32::from_le_bytes(cmd.fw_id);
-        let auth_result = if let Some(metadata_entry) =
+        // `auth_result` is paired with the measurement that authorization was
+        // actually performed against. Previously only the result was tracked and
+        // the stash below always recorded `cmd.measurement`, the caller-supplied
+        // value -- even on the LoadAddress/StagingAddress paths, where the value
+        // compared against the signed manifest is the digest Caliptra computes
+        // itself over the image via DMA. A caller could therefore pass any
+        // `measurement` it liked, have authorization succeed on the strength of
+        // the real image, and get its own arbitrary value recorded into the DPE
+        // TCI -- forging the attested measurement of an authorized image. Stash
+        // the authorizing measurement instead.
+        let (auth_result, authorized_measurement) = if let Some(metadata_entry) =
             find_metadata_entry(auth_manifest_image_metadata_col, cmd_fw_id)
         {
             // If 'ignore_auth_check' is set, then skip the image digest comparison and authorize the image.
             let flags = ImageMetadataFlags(metadata_entry.flags);
             if flags.ignore_auth_check() {
                 cfi_assert!(cfi_launder(flags.ignore_auth_check()));
-                IMAGE_AUTHORIZED
+                // Authorization was waived by the signed manifest, so there is no
+                // Caliptra-computed digest to record; the caller's value is what
+                // the manifest owner elected to trust.
+                (IMAGE_AUTHORIZED, cmd.measurement)
             } else if source == ImageHashSource::InRequest {
                 if cfi_launder(metadata_entry.digest) == cmd.measurement {
                     caliptra_cfi_lib::cfi_assert_eq_12_words(
                         &Array4x12::from(metadata_entry.digest).0,
                         &Array4x12::from(cmd.measurement).0,
                     );
-                    IMAGE_AUTHORIZED
+                    (IMAGE_AUTHORIZED, cmd.measurement)
                 } else {
-                    IMAGE_HASH_MISMATCH
+                    (IMAGE_HASH_MISMATCH, cmd.measurement)
                 }
             } else if source == ImageHashSource::LoadAddress
                 || source == ImageHashSource::StagingAddress
@@ -114,15 +127,15 @@ impl AuthorizeAndStashCmd {
                         &Array4x12::from(metadata_entry.digest).0,
                         &Array4x12::from(measurement).0,
                     );
-                    IMAGE_AUTHORIZED
+                    (IMAGE_AUTHORIZED, measurement)
                 } else {
-                    IMAGE_HASH_MISMATCH
+                    (IMAGE_HASH_MISMATCH, measurement)
                 }
             } else {
-                IMAGE_NOT_AUTHORIZED
+                (IMAGE_NOT_AUTHORIZED, cmd.measurement)
             }
         } else {
-            IMAGE_NOT_AUTHORIZED
+            (IMAGE_NOT_AUTHORIZED, cmd.measurement)
         };
         // Stash the measurement if the image is authorized.
         if auth_result == IMAGE_AUTHORIZED {
@@ -131,7 +144,7 @@ impl AuthorizeAndStashCmd {
                 let dpe_result = StashMeasurementCmd::stash_measurement(
                     drivers,
                     &cmd.fw_id,
-                    &cmd.measurement,
+                    &authorized_measurement,
                     cmd.svn,
                 )?;
                 if dpe_result != DpeErrorCode::NoError {

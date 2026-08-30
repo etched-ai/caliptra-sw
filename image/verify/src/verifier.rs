@@ -354,7 +354,14 @@ impl<Env: ImageVerificationEnv> ImageVerifier<Env> {
             .vendor_pub_key_info
             .ecc_key_descriptor
             .key_hash_count;
-        let last_key_idx: u32 = key_hash_count as u32 - 1;
+        // `key_hash_count == 0` is rejected by verify_vendor_pk_desc(), but that
+        // runs on a different path, so do not rely on it here. With
+        // overflow-checks disabled -- which the shipped firmware profile does --
+        // a plain `- 1` on zero wraps to u32::MAX, making the bounds check below
+        // accept *any* key index. Fail closed on the malformed descriptor instead.
+        let last_key_idx: u32 = (key_hash_count as u32)
+            .checked_sub(1)
+            .ok_or(CaliptraError::IMAGE_VERIFIER_ERR_VENDOR_ECC_PUB_KEY_INDEX_OUT_OF_BOUNDS)?;
 
         // Check if the key index is within bounds.
         if key_idx > last_key_idx {
@@ -401,7 +408,12 @@ impl<Env: ImageVerificationEnv> ImageVerifier<Env> {
             .vendor_pub_key_info
             .pqc_key_descriptor
             .key_hash_count;
-        let last_key_idx: u32 = key_hash_count as u32 - 1;
+        // See verify_vendor_ecc_pk_idx: `- 1` on a zero count wraps to u32::MAX
+        // when overflow checks are off, which would disable the bounds check
+        // immediately below.
+        let last_key_idx: u32 = (key_hash_count as u32)
+            .checked_sub(1)
+            .ok_or(CaliptraError::IMAGE_VERIFIER_ERR_VENDOR_PQC_PUB_KEY_INDEX_OUT_OF_BOUNDS)?;
 
         // Check if the key index is within bounds.
         if key_idx > last_key_idx {
