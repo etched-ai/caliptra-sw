@@ -813,8 +813,16 @@ impl<'a> DmaRecovery<'a> {
             let recovery = regs_mut.sec_fw_recovery_if();
 
             // Read the image size from INDIRECT_FIFO_CTRL1 register. Image size is in DWORDs.
+            // This register is written by the external recovery agent, so the
+            // value is outside Caliptra's trust boundary. The shipped firmware
+            // profile builds with overflow checks off, where a plain `* 4` on any
+            // value >= 0x4000_0000 wraps silently to a much smaller byte count and
+            // the recovery flow proceeds against a truncated image. Reject the
+            // out-of-range declaration instead of wrapping.
             let image_size_dwords = recovery.indirect_fifo_ctrl_1().read();
-            let image_size_bytes = image_size_dwords * size_of::<u32>() as u32;
+            let image_size_bytes = image_size_dwords
+                .checked_mul(size_of::<u32>() as u32)
+                .ok_or(CaliptraError::DRIVER_DMA_FIFO_INVALID_SIZE)?;
             cprintln!(
                 "[dma-recovery] Payload available, {} bytes",
                 image_size_bytes

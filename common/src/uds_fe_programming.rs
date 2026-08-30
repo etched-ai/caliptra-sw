@@ -212,7 +212,10 @@ impl UdsFeProgrammingFlow {
             let config = self.init_otp_config(soc_ifc);
             let otp_ctrl = DmaOtpCtrl::new(AxiAddr::from(config.fuse_controller_base_addr), dma);
 
-            let _ = otp_ctrl.with_regs_mut(|regs| {
+            // Same nested-Result shape as in `zeroize` below: propagate both the
+            // register-window Result and the closure's own Result rather than
+            // discarding the inner one.
+            otp_ctrl.with_regs_mut(|regs| {
                 // Helper function to check if DAI is idle using the configurable bit number
                 let is_dai_idle = || -> bool {
                     let status: u32 = regs.status().read().into();
@@ -275,7 +278,7 @@ impl UdsFeProgrammingFlow {
                 while !is_dai_idle() {}
 
                 Ok::<(), CaliptraError>(())
-            })?;
+            })??;
 
             Ok(())
         };
@@ -325,7 +328,17 @@ impl UdsFeProgrammingFlow {
             4
         };
 
-        let _ = otp_ctrl.with_regs_mut(|regs| {
+        // `with_regs_mut` returns `CaliptraResult<T>` where `T` is the closure's
+        // own return type, so this call yields `CaliptraResult<CaliptraResult<()>>`.
+        // The outer Result reports whether the register window could be taken; the
+        // inner one carries the read-back verification result accumulated below.
+        // This was previously `let _ = ...?`, which propagated only the outer
+        // Result and silently dropped the inner one -- so a partition that read
+        // back as NOT cleared (UDS_FE_ZEROIZATION_SEED_NOT_CLEARED,
+        // ..._MARKER_NOT_CLEARED, ..._DIGEST_NOT_CLEARED) still returned Ok(())
+        // and the caller reported successful destruction of the DICE root secret.
+        // Both Results must propagate, hence the double `?`.
+        otp_ctrl.with_regs_mut(|regs| {
             // Helper to wait for DAI idle state
             let wait_dai_idle = || loop {
                 let status: u32 = regs.status().read().into();
@@ -393,7 +406,7 @@ impl UdsFeProgrammingFlow {
 
             // Return the accumulated result
             result
-        })?;
+        })??;
 
         cprintln!("[{}] -- Zeroization completed", self.prefix());
 
